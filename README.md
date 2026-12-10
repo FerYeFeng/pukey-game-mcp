@@ -35,6 +35,8 @@ py -3 -m venv .venv
 
 先用 `get_strategy` 读取规则，再用 `get_state` 获取当前状态。把返回的 `revision` 和动作 ID 传给 `act`，操作后重新读取。换酒、出牌、选杯和弃牌等决策还需提交简短的 `reason`、`risk` 和 `expected`。游戏提供原生跳过按钮时会自动跳过片头和剧情。
 
+换酒和换规则都有可能变差。策略会先比较当前选项的可行性，再决定是否值得重抽，免费更改也适用。
+
 ## 直接用 DeepSeek
 
 ```powershell

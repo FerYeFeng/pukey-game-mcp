@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 from ctypes import wintypes
 from pathlib import Path
 import sys
@@ -175,8 +176,10 @@ class Overlay:
             text = plan
         elif last.get("label"):
             label = str(last["label"])
-            reason = str(last.get("reason") or "").rstrip("。")
-            text = f"我选{label}，因为{reason}。" if reason else f"我选{label}。"
+            reason = re.sub(r"^(?:因为|理由|依据)[：:，,\s]*", "", str(last.get("reason") or "").strip())
+            if reason and not reason.endswith(("。", "！", "？", "…", ".", "!", "?")):
+                reason += "。"
+            text = f"我选「{label}」。{reason}"
         else:
             return ""
         if len(text) > self.max_chars:
