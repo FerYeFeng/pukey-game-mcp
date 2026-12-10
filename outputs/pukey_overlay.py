@@ -1,0 +1,280 @@
+"""Always-on-top scoreboard and thought overlay for the game window's top-right corner.
+
+Two independent feeds:
+  * work/pukey-mailbox/hud.json - written by the Lua bridge: current round and latest action.
+  * work/thinking.txt          - written by the MCP client: what the agent is doing.
+
+Both are optional; the overlay shrinks to just the scoreboard when there is no thought text.
+"""
+
+import argparse
+import ctypes
+import json
+import os
+from ctypes import wintypes
+from pathlib import Path
+import sys
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+
+
+DEBUG = bool(os.environ.get("PUKEY_OVERLAY_DEBUG"))
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TEXT = ROOT / "work" / "thinking.txt"
+DEFAULT_HUD = ROOT / "work" / "pukey-mailbox" / "hud.json"
+PROCESS_NAME = "PUKEY_GODDESS_SHOT_TRICK"
+
+BACKGROUND = "#141018"
+ROUND_COLOR = "#EFE7F6"
+RULE_COLOR = "#3B2F44"
+HUD_STALE = 25  # seconds without a bridge update before the counters read as unknown
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM),
+                               wintypes.LPARAM]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+GA_ROOT = 2
+
+
+def wrap_text(text, font, limit):
+    """Hard-wrap with real font metrics: Tk only breaks at spaces, which mangles Chinese lines."""
+    lines = []
+    for raw in text.splitlines():
+        line = ""
+        for char in raw:
+            if line and font.measure(line + char) > limit:
+                lines.append(line)
+                line = ""
+            line += char
+        lines.append(line)
+    # Chinese typesetting never starts a line with closing punctuation, so pull the previous
+    # glyph down instead of leaving it dangling.
+    for index in range(1, len(lines)):
+        if lines[index] and lines[index][0] in "，。、；：？！）》”’…" and len(lines[index - 1]) > 1:
+            lines[index] = lines[index - 1][-1] + lines[index]
+            lines[index - 1] = lines[index - 1][:-1]
+    return "\n".join(lines)
+
+
+def process_name(pid):
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buffer))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return Path(buffer.value).name.lower()
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def find_game_window():
+    found = []
+
+    def callback(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return True
+        if not process_name(pid.value).startswith(PROCESS_NAME.lower()):
+            return True
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        if rect.right - rect.left < 320 or rect.bottom - rect.top < 240:
+            return True
+        found.append((hwnd, rect))
+        return True
+
+    user32.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(callback), 0)
+    if not found:
+        return (None, None)
+    # Several processes share the game name; the playable window is the big one.
+    hwnd, rect = max(found, key=lambda item: (item[1].right - item[1].left) * (item[1].bottom - item[1].top))
+    return hwnd, rect
+
+
+class Overlay:
+    def __init__(self, text_path, hud_path, width, top_offset, margin, max_chars, alpha,
+                 window_finder=find_game_window):
+        self.text_path = text_path
+        self.hud_path = hud_path
+        self.window_finder = window_finder
+        self.width = width
+        self.top_offset = top_offset
+        self.margin = margin
+        self.max_chars = max_chars
+        self.alpha = alpha
+        self.current_text = None
+        self.current_hud = None
+        self.last_hud = None
+        self.geometry = None
+        self.shown = False
+        self.hwnd = None
+
+        self.root = tk.Tk()
+        self.root.title("pukey-think")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", alpha)
+        self.root.configure(bg=BACKGROUND)
+
+        hud_font = tkfont.Font(family="Microsoft YaHei UI", size=13, weight="bold")
+        self.body_font = tkfont.Font(family="Microsoft YaHei UI", size=13)
+
+        self.scoreboard = tk.Frame(self.root, bg=BACKGROUND)
+        self.scoreboard.pack(fill="x", padx=12, pady=(8, 0))
+        self.round_label = tk.Label(self.scoreboard, text="未开局", font=hud_font,
+                                    fg=ROUND_COLOR, bg=BACKGROUND, anchor="w")
+        self.round_label.pack(side="left")
+        self.rule = tk.Frame(self.root, bg=RULE_COLOR, height=1)
+        self.label = tk.Label(
+            self.root, text="", font=self.body_font, fg="#F6EEF7", bg=BACKGROUND,
+            justify="left", anchor="nw", wraplength=0, padx=12, pady=8,
+        )
+
+        self.root.update_idletasks()
+        self.make_click_through()
+        self.root.withdraw()
+
+    def make_click_through(self):
+        hwnd = user32.GetAncestor(self.root.winfo_id(), GA_ROOT)
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+
+    def read_text(self, hud=None):
+        """Show one natural sentence for the latest action or plan."""
+        last = (hud or {}).get("last") or {}
+        ran_at = last.get("at")
+        try:
+            plan = self.text_path.read_text(encoding="utf-8").strip()
+            planned_at = self.text_path.stat().st_mtime
+        except OSError:
+            plan, planned_at = "", 0.0
+        if plan and (not isinstance(ran_at, (int, float)) or planned_at >= ran_at):
+            text = plan
+        elif last.get("label"):
+            label = str(last["label"])
+            reason = str(last.get("reason") or "").rstrip("。")
+            text = f"我选{label}，因为{reason}。" if reason else f"我选{label}。"
+        else:
+            return ""
+        if len(text) > self.max_chars:
+            text = text[:self.max_chars].rstrip() + "…"
+        return wrap_text(text, self.body_font, self.width - 36)
+
+    def read_hud(self):
+        """The bridge rewrites the file about twice a second; a stale one means no live game."""
+        try:
+            data = json.loads(self.hud_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return self.last_hud if self._fresh(self.last_hud) else None
+        if not isinstance(data, dict):
+            return None
+        updated = data.get("updated")
+        if not isinstance(updated, (int, float)) or time.time() - updated > HUD_STALE:
+            return None
+        self.last_hud = data
+        return data
+
+    @staticmethod
+    def _fresh(data):
+        return isinstance(data, dict) and isinstance(data.get("updated"), (int, float)) \
+            and time.time() - data["updated"] <= HUD_STALE
+
+    @staticmethod
+    def _count(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return int(value)
+
+    def refresh_scoreboard(self, hud):
+        round_no = self._count(hud.get("round")) if hud else None
+        if round_no == self.current_hud:
+            return
+        self.current_hud = round_no
+        self.round_label.configure(text=f"第 {round_no} 轮" if round_no is not None else "未开局")
+
+    def refresh_text(self, text):
+        if text == self.current_text:
+            return
+        self.current_text = text
+        if text:
+            self.rule.pack(fill="x", padx=12, pady=(7, 0))
+            self.label.pack(fill="both", expand=True)
+            self.label.configure(text=text)
+        else:
+            self.label.pack_forget()
+            self.rule.pack_forget()
+
+    def place(self):
+        hwnd, rect = self.window_finder()
+        self.hwnd = hwnd
+        if not hwnd:
+            if self.shown:
+                self.root.withdraw()
+                self.shown = False
+            return False
+        self.root.update_idletasks()
+        height = max(44, self.root.winfo_reqheight())
+        x = rect.right - self.width - self.margin
+        y = rect.top + self.top_offset
+        geometry = f"{self.width}x{height}+{x}+{y}"
+        if geometry != self.geometry:
+            self.geometry = geometry
+            self.root.geometry(geometry)
+        if not self.shown:
+            self.root.deiconify()
+            self.shown = True
+        if DEBUG:
+            print(f"hwnd={hwnd} rect={rect.left},{rect.top},{rect.right},{rect.bottom} "
+                  f"at {x},{y} {self.width}x{height}", flush=True)
+        return True
+
+    def update(self):
+        hud = self.read_hud()
+        self.refresh_scoreboard(hud)
+        self.refresh_text(self.read_text(hud))
+        visible = self.place()
+        self.root.after(260 if visible else 600, self.update)
+
+    def run(self):
+        self.update()
+        self.root.mainloop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--text", type=Path, default=DEFAULT_TEXT)
+    parser.add_argument("--hud", type=Path, default=DEFAULT_HUD)
+    parser.add_argument("--width", type=int, default=380)
+    parser.add_argument("--top", type=int, default=58, help="distance from the game window top")
+    parser.add_argument("--margin", type=int, default=14, help="distance from the right edge")
+    parser.add_argument("--max-chars", type=int, default=300)
+    parser.add_argument("--alpha", type=float, default=0.9)
+    args = parser.parse_args()
+    Overlay(args.text, args.hud, args.width, args.top, args.margin, args.max_chars, args.alpha).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
