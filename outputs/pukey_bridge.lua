@@ -82,6 +82,7 @@ local function roundResult(game, phase)
     if type(phase) ~= "number" or phase == 0 then return nil end
     local player, opponent = stats(game.Player), stats(game.Bartender)
     if not player or not opponent then return nil end
+    if player.busted and opponent.busted then return "draw" end
     if player.busted and not opponent.busted then return "loss" end
     if opponent.busted and not player.busted then return "win" end
 end
@@ -205,6 +206,57 @@ local glassLayout
 local interactionUntil = 0
 local lastRoomInteraction
 local choiceUntil = 0
+local drawJourney = false
+local lastDrawKey
+local coinStop
+local lastCoinResult
+
+local function pressCoin(widget)
+    widget["BndEvt__WB_CoinFlip_Button_24_K2Node_ComponentBoundEvent_0_OnButtonPressedEvent__DelegateSignature"](widget)
+end
+
+local function scheduleCoinStop(coin, front)
+    local state = {widget = fullName(coin), status = "waiting", deadline = os.time() + 4}
+    coinStop = state
+    local handle
+    handle = LoopInGameThreadWithDelay(8, function()
+        if coinStop ~= state or not valid(coin) or not coin:IsInViewport() or not shown(coin)
+            or os.time() >= state.deadline then
+            CancelDelayedAction(handle)
+            state.status = "expired"
+            return
+        end
+        local ok, face = pcall(function() return coin["IsCurrentFront?"](coin) end)
+        if ok and type(face) == "boolean" and face == front then
+            CancelDelayedAction(handle)
+            local pressed = pcall(pressCoin, coin)
+            state.status = pressed and "sent" or "expired"
+            state.deadline = os.time() + 3
+        end
+    end)
+end
+
+local function readRule(asset, library)
+    if not valid(asset) then return nil end
+    local rule = {name = text(asset.ItemName), effects = {}}
+    if valid(library) then
+        local descriptions = {}
+        pcall(function()
+            asset.SkillDataMap:ForEach(function(key, value)
+                local ok, effect = pcall(function() return text(library:GetSkillDescriptionMain(value:get(), 0)) end)
+                if ok and effect ~= "" then descriptions[#descriptions + 1] = {key = key:get(), text = effect} end
+            end)
+        end)
+        table.sort(descriptions, function(a, b) return a.key < b.key end)
+        for _, effect in ipairs(descriptions) do rule.effects[#rule.effects + 1] = effect.text end
+    end
+    return rule
+end
+
+local function rememberCoinResult(widget, round, turn)
+    lastCoinResult = {face = widget.IsFront and "front" or "back", round = round, turn = turn}
+    return lastCoinResult
+end
 
 local function numberGlasses(glasses, boardKey, round, turn)
     if not glassLayout or glassLayout.board ~= boardKey
@@ -460,6 +512,7 @@ local function snapshot()
         return data, handlers
     end
     local progress = find("BCS_PlayerProgressSubsystem")
+    local ruleLibrary
     if game then
         data.scene = "game"
         data.round = game:GetCurrentRoundNumber()
@@ -487,9 +540,66 @@ local function snapshot()
         end
         if data.phase ~= 0 and data.player and data.opponent then
             data.round_result = roundResult(game, data.phase)
-            if data.round_result == "loss" then data.match_result = "loss" end
+            if data.round_result == "draw" then
+                local drawKey = tostring(data.round) .. ":" .. tostring(data.turn)
+                if lastDrawKey ~= drawKey then
+                    lastDrawKey, drawJourney = drawKey, true
+                end
+            elseif data.round_result == nil and data.turn == 0 then
+                lastDrawKey = nil
+            end
             if game:IsPlayingFinalLevelClearedScript() then data.match_result = "win" end
         end
+        ruleLibrary = StaticFindObject("/Script/Bacchus.Default__BCS_SkillDataFunctionLibrary")
+        local rules = {}
+        local read = pcall(function()
+            game.CurrentFamSkills:ForEach(function(_, wrapped)
+                local rule = readRule(wrapped:get(), ruleLibrary)
+                if rule then rules[#rules + 1] = rule end
+            end)
+            if #rules == 0 and valid(game.CurrentFamSkill) then
+                rules[1] = readRule(game.CurrentFamSkill, ruleLibrary)
+            end
+        end)
+        if read then
+            data.rules = rules
+            if not rules[1] and data.rule then data.rule_hud = data.rule end
+            data.rule = rules[1] and rules[1].name or nil
+            data.second_rule = rules[2] and rules[2].name or nil
+        end
+        if lastCoinResult and lastCoinResult.round == data.round and lastCoinResult.turn == data.turn then
+            data.last_coin_flip = lastCoinResult
+        end
+    end
+    local coin = widget("WB_CoinFlip_C")
+    local coinResult = widget("WB_CoinFlipResult_C")
+    if coinResult then
+        data.scene = "coin_flip"
+        data.last_coin_flip = rememberCoinResult(coinResult, data.round, data.turn)
+        data.coin_flip = {stage = "result", face = data.last_coin_flip.face}
+        return data, handlers
+    elseif coin then
+        data.scene = "coin_flip"
+        local key = fullName(coin)
+        local stop = coinStop and coinStop.widget == key and coinStop or nil
+        if stop and stop.status == "sent" and os.time() >= stop.deadline then
+            stop.status = "expired"
+        end
+        local canStop = valid(coin.Button_24) and shown(coin.Button_24) and coin.Button_24:GetIsEnabled()
+        data.coin_flip = {stage = "spinning", stop_status = stop and stop.status or nil}
+        if canStop and (not stop or stop.status == "expired") then
+            add("stop_coin_flip", "停下硬币", function()
+                pressCoin(coin)
+                coinStop = {widget = key, status = "sent", deadline = os.time() + 3}
+            end)
+            if coin.bUseFallbackResult == false then
+                add("stop_coin_flip_front", "等到正面时按停", function() scheduleCoinStop(coin, true) end)
+                add("stop_coin_flip_back", "等到反面时按停", function() scheduleCoinStop(coin, false) end)
+            end
+        end
+        return data, handlers
+    else
+        coinStop = nil
     end
     local comicSkip = widget("WB_ComicEvent_C") and find("BCS_ChobiComicSkipSubsystem")
     if comicSkip and comicSkip:IsSkipping() then
@@ -530,7 +640,7 @@ local function snapshot()
     local handChoice = widget("WB_Choise_C")
     if handChoice then
         local searchPanel = widget("WB_CommonDialogue_ForSearch_C")
-        if data.round_result and not searchPanel then
+        if data.round_result and data.round_result ~= "draw" and not searchPanel then
             data.scene = "result"
             return data, handlers
         end
@@ -574,7 +684,23 @@ local function snapshot()
         elseif rightLabel == "接受" or rightLabel == "Accept" then
             data.choice_purpose = "rule_offer"
             local suggested = wrapper("WB_MainGame_SuggestFamRule_C")
-            if suggested then data.proposed_rule = textsIn(suggested, 12) end
+            if suggested then
+                data.proposed_rule = textsIn(suggested, 12)
+                local proposals = {}
+                pcall(function()
+                    local primary = suggested["Skill Item Data"]
+                    if not valid(primary) and game then primary = game.LastSuggestedFamSkill end
+                    local rule = readRule(primary, ruleLibrary)
+                    if rule then proposals[#proposals + 1] = rule end
+                    if game then
+                        local partner = game:GetSuggestedFamSkillPartner()
+                        if valid(partner) and fullName(partner) ~= fullName(primary) then
+                            proposals[#proposals + 1] = readRule(partner, ruleLibrary)
+                        end
+                    end
+                end)
+                if #proposals > 0 then data.proposed_rules = proposals end
+            end
             if not data.proposed_rule or #data.proposed_rule == 0 then
                 data.proposed_rule = textsIn(handChoice, 14)
             end
@@ -737,6 +863,9 @@ local function snapshot()
             if label == "交谈" or label == "Talk" or label == "話す" then
                 entry.name = "梵"
                 entry.kind = "talk"
+            elseif label == "返回吧台" or label == "Return to the Bar" or label == "バーへ戻る" then
+                entry.name = "吧台"
+                entry.kind = "return_to_bar"
             else
                 local ok, mesh = pcall(function()
                     return fullName(actor.OutlineActor.StaticMeshComponent.StaticMesh)
@@ -759,8 +888,12 @@ local function snapshot()
                     lastRoomInteraction = {
                         id = id, point_id = point, label = targetLabel, status = "pending",
                         actor = actor, was_used = wasUsed, previous_actor = previousActor,
+                        returns_to_bar = entry.kind == "return_to_bar",
                     }
                 end)
+                if drawJourney and entry.kind == "return_to_bar" then
+                    data.draw_recovery_action = id
+                end
             end
             table.insert(data.interactions, entry)
         end)
@@ -990,6 +1123,7 @@ local function current()
             local newlyUsed = valid(attempt.actor) and attempt.actor.bIsInteracted and not attempt.was_used
             if newlyUsed or (matches and (currentActor ~= attempt.previous_actor or data.scene ~= "exploration")) then
                 attempt.status = "confirmed"
+                if attempt.returns_to_bar then drawJourney = false end
             elseif os.time() >= interactionUntil then
                 attempt.status = "unconfirmed"
             end
@@ -1034,11 +1168,11 @@ end
 -- The overlay runs in its own process, so the scoreboard is published as a small file it polls.
 -- It is refreshed on a timer rather than on request, so it also stays live during manual play.
 local function publishHud()
-    local game = find("BCS_MainGameSubsystem")
     local hud = {updated = os.time()}
-    if valid(game) and not widget("WB_Title_C") and not widget("WB_Boot_C") then
-        local okRound, round = pcall(function() return game:GetCurrentRoundNumber() end)
-        if okRound and type(round) == "number" and round >= 1 then hud.round = round end
+    local result = widget("WB_CoinFlipResult_C")
+    if result then
+        local game = find("BCS_MainGameSubsystem")
+        if game then rememberCoinResult(result, game:GetCurrentRoundNumber(), game.CurrentTurn) end
     end
     hud.last = lastAction
     local temp = mailbox .. "/hud.tmp"

@@ -25,6 +25,7 @@ RULES = (
     "kind=picture_frame 是相框。soul_offer 是相框里的灵魂选项，先读 exploration_offer 的名称和效果、"
     "双方选项费用与当前金币，再按按钮标签决定是否接受。仅限下一轮的效果不计入本轮。"
     "要对决就与梵交谈，推进对白，再选择动作标签为「和梵一决胜负」的选项。"
+    "平局会进入后续场景。出现「返回吧台」时回吧台，等游戏加载完成后再继续酒局。"
     "interaction_pending 或 choice_pending 表示正在过渡，等待并重新读取状态。"
     "last_room_interaction.status 表示目标交互是否得到游戏确认。有明确 OK 的弹窗可用 key_enter。"
     "\n胜负与回合。让梵达到上限且自己仍低于上限才赢，刚好达到也算爆酒，双方同时爆酒是平局。"
@@ -40,9 +41,10 @@ RULES = (
     "没有可靠牌池或抽取分布时，用可能变好或变差来比较，不把理想酒组当成重抽预期。"
     "\n梵的规则。她通常每喝三杯就提出规则。规则可能改变酒值、金币和牌的使用条件，也可能叠加。"
     "rule_offer 时比较接受提议和付费更改。先看当前规则与提议，再结合双方醉意余量、金币和牌效权衡。"
+    "rules 是所有同时生效的规则和牌面效果。proposed_rules 是本次提议的全部项目，逐条比较并考虑叠加。"
     "更改规则也会换成未知提议。当前规则可承担或有利就可以接受；看见明确不利且值得付费避开时再更改。"
     "规则名称不等于完整效果；优先读取界面规则说明/提示，缺少说明时标为未知。"
-    "不要仅凭 Double/ダブル 名称断言酒值翻倍：本次实测在该规则下，基础酒值5对应双方各增加5，未观察到翻倍。"
+    "规则效果以游戏牌面为准。当前展示酒值可能已经包含规则修正，避免未经核实再乘一次。"
     "后续应逐杯对照公开基础值与结算后的醉意变化；若观测冲突，以当前局实测为准并说明样本有限。"
     "Brain Fog 等效果也以当前规则说明和牌面门槛为准，不按名称猜。若规则叠加或效果不明确，就说明不确定。"
     "\n选杯与卡牌。"
@@ -57,6 +59,8 @@ RULES = (
     "先比较重复牌、下一轮用得上的牌和长期价值，再标记要弃的牌。已标记的牌可撤销，"
     "按 discard_remaining 补足张数，discard_can_confirm 为真时核对即将弃掉的牌并确认。"
     "弃牌界面不会使用卡牌。未知酒值和胜率不要编造。"
+    "\n抛硬币。scene=coin_flip 时使用 actions 里的按停动作。若游戏允许看动画时机，可让桥接等待指定面。"
+    "只有 coin_flip.stage=result 或 last_coin_flip 才表示实际落下的面。没有可靠的正反面与效果对应时，不猜测结果。"
 )
 
 
@@ -143,6 +147,12 @@ class Game:
                     write_thought("我先跳过这段剧情，直接继续游戏。")
                     sleep(0.25)
                     return {**self.state(), "auto_skipped": skip["label"]}
+            recovery = state.get("draw_recovery_action")
+            if recovery and any(action["id"] == recovery for action in state["actions"]):
+                returned = self.act(recovery, state["revision"], "平局结束了，回吧台继续")
+                if returned["ok"]:
+                    write_thought("平局结束了，我先回吧台。")
+                    return {**self.state(), "auto_recovered_draw": True}
         return state
 
     def act(self, action_id, revision, reason=""):
@@ -236,7 +246,8 @@ def serve(game):
             },
             "offers": {
                 "drink_offer": "proposed_drinks 是公开酒组，hand_left 更改，hand_right 锁定，以动作标签核对。",
-                "rule_offer": "rule/second_rule 是当前规则，proposed_rule 来自提议界面。按实际标签决定更改或接受。",
+                "rule_offer": "比较 rules 和 proposed_rules；proposed_rule 保留提议窗口原文。按实际标签更改或接受。",
+                "rules": "rules 是所有已生效规则；proposed_rules 是当前提议的规则及效果。兼容字段 rule / second_rule 只显示前两条。",
                 "cost": "hand_left_cost 为界面金币费用。字段缺失时费用未知。",
             },
             "cards_and_glasses": {
@@ -248,6 +259,7 @@ def serve(game):
                 "select_glass_N": "直接执行第 N 杯的当前合法动作。",
             },
             "decision": "换酒、换规则、选杯和出牌时传 reason、risk、expected。游戏接收动作后用 get_state 核实变化。",
+            "coin_flip": "stop_coin_flip 立即按停。若提供 stop_coin_flip_front/back，桥接会等待对应的动画面后按停，再读取实际结果。",
         }
 
     @server.tool(structured_output=True)
@@ -325,7 +337,7 @@ def ask_deepseek(key, goal, state, recent, thinking=False):
 def needs_decision_summary(action_id):
     return action_id in ("hand_left", "hand_right", "confirm_glass", "draw", "confirm_discard",
                          "return_from_card") or action_id.startswith(
-        ("select_glass_", "focus_glass_", "use_card_", "toggle_discard_")
+        ("select_glass_", "focus_glass_", "use_card_", "toggle_discard_", "stop_coin_flip")
     )
 
 
@@ -418,7 +430,7 @@ def decision_context(state):
         stats = state.get(side)
         if stats:
             context[f"{side}_to_limit"] = stats["max_alcohol"] - stats["alcohol"]
-    for name in ("rule", "second_rule", "proposed_rule", "choice_purpose", "hand_left_cost",
+    for name in ("rules", "proposed_rules", "proposed_rule", "choice_purpose", "hand_left_cost",
                  "hand_right_cost", "exploration_offer", "coins"):
         if name in state:
             context[name] = state[name]
@@ -433,15 +445,18 @@ def decision_context(state):
             {"index": card["index"], "name": card["name"]}
             for card in state.get("cards", []) if card.get("selected")
         ]
+    if state["scene"] == "coin_flip":
+        context["coin_flip"] = state.get("coin_flip")
     return context
 
 
 def game_observation(state):
     observed = {key: state[key] for key in (
         "scene", "round", "turn", "selected_glass", "round_result", "match_result", "preview_card", "coins", "glass_purpose",
-        "rule", "second_rule", "proposed_rule", "proposed_drinks", "hand_left_cost",
+        "rules", "proposed_rules", "proposed_rule", "proposed_drinks", "hand_left_cost",
         "searches_left", "interaction_pending", "dialogue", "exploration_offer",
         "discard_required", "discard_selected", "discard_remaining", "hand_capacity",
+        "coin_flip", "last_coin_flip", "draw_recovery_action",
     ) if key in state}
     for side in ("player", "opponent"):
         if side in state:

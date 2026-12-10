@@ -1,10 +1,10 @@
-"""Always-on-top scoreboard and thought overlay for the game window's top-right corner.
+"""Always-on-top thought overlay for the game window's top-right corner.
 
 Two independent feeds:
-  * work/pukey-mailbox/hud.json - written by the Lua bridge: current round and latest action.
+  * work/pukey-mailbox/hud.json - written by the Lua bridge: latest action.
   * work/thinking.txt          - written by the MCP client: what the agent is doing.
 
-Both are optional; the overlay shrinks to just the scoreboard when there is no thought text.
+The overlay hides when there is no thought text.
 """
 
 import argparse
@@ -27,8 +27,6 @@ DEFAULT_HUD = ROOT / "work" / "pukey-mailbox" / "hud.json"
 PROCESS_NAME = "PUKEY_GODDESS_SHOT_TRICK"
 
 BACKGROUND = "#141018"
-ROUND_COLOR = "#EFE7F6"
-RULE_COLOR = "#3B2F44"
 HUD_STALE = 25  # seconds without a bridge update before the counters read as unknown
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -127,7 +125,6 @@ class Overlay:
         self.max_chars = max_chars
         self.alpha = alpha
         self.current_text = None
-        self.current_hud = None
         self.last_hud = None
         self.geometry = None
         self.shown = False
@@ -140,15 +137,7 @@ class Overlay:
         self.root.attributes("-alpha", alpha)
         self.root.configure(bg=BACKGROUND)
 
-        hud_font = tkfont.Font(family="Microsoft YaHei UI", size=13, weight="bold")
         self.body_font = tkfont.Font(family="Microsoft YaHei UI", size=13)
-
-        self.scoreboard = tk.Frame(self.root, bg=BACKGROUND)
-        self.scoreboard.pack(fill="x", padx=12, pady=(8, 0))
-        self.round_label = tk.Label(self.scoreboard, text="未开局", font=hud_font,
-                                    fg=ROUND_COLOR, bg=BACKGROUND, anchor="w")
-        self.round_label.pack(side="left")
-        self.rule = tk.Frame(self.root, bg=RULE_COLOR, height=1)
         self.label = tk.Label(
             self.root, text="", font=self.body_font, fg="#F6EEF7", bg=BACKGROUND,
             justify="left", anchor="nw", wraplength=0, padx=12, pady=8,
@@ -205,35 +194,20 @@ class Overlay:
         return isinstance(data, dict) and isinstance(data.get("updated"), (int, float)) \
             and time.time() - data["updated"] <= HUD_STALE
 
-    @staticmethod
-    def _count(value):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        return int(value)
-
-    def refresh_scoreboard(self, hud):
-        round_no = self._count(hud.get("round")) if hud else None
-        if round_no == self.current_hud:
-            return
-        self.current_hud = round_no
-        self.round_label.configure(text=f"第 {round_no} 轮" if round_no is not None else "未开局")
-
     def refresh_text(self, text):
         if text == self.current_text:
             return
         self.current_text = text
         if text:
-            self.rule.pack(fill="x", padx=12, pady=(7, 0))
             self.label.pack(fill="both", expand=True)
             self.label.configure(text=text)
         else:
             self.label.pack_forget()
-            self.rule.pack_forget()
 
     def place(self):
         hwnd, rect = self.window_finder()
         self.hwnd = hwnd
-        if not hwnd:
+        if not hwnd or not self.current_text:
             if self.shown:
                 self.root.withdraw()
                 self.shown = False
@@ -256,7 +230,6 @@ class Overlay:
 
     def update(self):
         hud = self.read_hud()
-        self.refresh_scoreboard(hud)
         self.refresh_text(self.read_text(hud))
         visible = self.place()
         self.root.after(260 if visible else 600, self.update)
