@@ -201,9 +201,43 @@ local function press(button)
 end
 
 local lockedOffer
+local glassLayout
 local interactionUntil = 0
 local lastRoomInteraction
 local choiceUntil = 0
+
+local function numberGlasses(glasses, boardKey, round, turn)
+    if not glassLayout or glassLayout.board ~= boardKey
+        or glassLayout.round ~= round or glassLayout.turn ~= turn then
+        glassLayout = {board = boardKey, round = round, turn = turn, positions = {}}
+    end
+    local positions = glassLayout.positions
+    local complete, hasNew = true, false
+    for _, glass in ipairs(glasses) do
+        if glass.index < 0 then complete = false end
+        if not positions[glass.key] then hasNew = true end
+    end
+    -- Unreal's display indices run from screen right to left. After selection some become -1.
+    table.sort(glasses, function(a, b)
+        if a.index ~= b.index then return a.index > b.index end
+        return a.key < b.key
+    end)
+    if hasNew and (complete or next(positions) == nil) then
+        positions = {}
+        for i, glass in ipairs(glasses) do positions[glass.key] = i end
+        glassLayout.positions = positions
+    end
+    local nextPosition = 0
+    for _, position in pairs(positions) do nextPosition = math.max(nextPosition, position) end
+    for _, glass in ipairs(glasses) do
+        if not positions[glass.key] then
+            nextPosition = nextPosition + 1
+            positions[glass.key] = nextPosition
+        end
+        glass.position = positions[glass.key]
+    end
+    table.sort(glasses, function(a, b) return a.position < b.position end)
+end
 
 local function cardDetails(item, index, progress, library)
     local identity = fullName(item)
@@ -741,14 +775,17 @@ local function snapshot()
             if valid(actor) then registered[actor:GetFullName()] = true end
         end)
         local selected = valid(current) and current:GetFullName() or nil
-        local glasses = {}
+        local placed, glasses = {}, {}
         board.GlassesOnBoard:ForEach(function(_, item)
             local glass = item:get()
-            if valid(glass) and registered[glass:GetFullName()] then
-                glasses[#glasses + 1] = {index = board:GetDisplayIndex(glass), actor = glass}
+            if valid(glass) then
+                placed[#placed + 1] = {index = board:GetDisplayIndex(glass), key = fullName(glass), actor = glass}
             end
         end)
-        table.sort(glasses, function(a, b) return a.index < b.index end)
+        numberGlasses(placed, fullName(board), data.round, data.turn)
+        for _, glass in ipairs(placed) do
+            if registered[glass.key] then glasses[#glasses + 1] = glass end
+        end
         if #glasses > 0 then
             data.scene = "glass_selection"
             data.glasses = {}
@@ -757,7 +794,8 @@ local function snapshot()
                 if glass.actor.WaitSelectForSkill == true then cardTargeting = true end
             end
             data.glass_purpose = cardTargeting and "card_target" or "drink"
-            for i, glass in ipairs(glasses) do
+            for _, glass in ipairs(glasses) do
+                local i = glass.position
                 local skillTarget = glass.actor.WaitSelectForSkill == true
                 local eligible = not locked and (not cardTargeting or skillTarget) and glass.actor:CanSelect()
                 local entry = {position = i, target = glass.actor:GetFName():ToString(),
@@ -775,7 +813,7 @@ local function snapshot()
                         if description ~= "" then entry.description = description end
                     end
                 end
-                data.glasses[i] = entry
+                data.glasses[#data.glasses + 1] = entry
                 if eligible then
                     local title = cardTargeting and "对第 " .. i .. " 杯使用牌效" or "选择并确认第 " .. i .. " 杯"
                     local id = "select_glass_" .. i
